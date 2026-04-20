@@ -1,40 +1,41 @@
 /**
- * Process ADPCM mono data from a WAV file
+ * Process ADPCM data from a WAV file into Playdate PDA block layout.
  * @param {ArrayBuffer} inputBuffer - The input ADPCM data buffer
  * @param {number} blockSize - Size of each ADPCM block
- * @returns {ArrayBuffer} Processed output buffer
+ * @param {boolean} stereo - Whether the source block is stereo ADPCM
+ * @returns {Buffer} Processed output buffer
  */
 export function processADPCM(inputBuffer, blockSize, stereo) {
-  // Create data views for reading from input buffer
-  const inputView = new DataView(new Uint8Array(inputBuffer).buffer);
+  const inputBytes = new Uint8Array(inputBuffer);
+  const inputView = new DataView(
+    inputBytes.buffer,
+    inputBytes.byteOffset,
+    inputBytes.byteLength
+  );
 
-  // Create output buffer (size will depend on input length, this is an estimate)
-  const outputBuffer = new ArrayBuffer(inputBuffer.byteLength + 100); // Extra space for headers, etc.
+  // PDA output is the input payload plus a 2-byte block size prefix.
+  const outputBuffer = new ArrayBuffer(inputBytes.byteLength + 2);
   const outputView = new DataView(outputBuffer);
   let outputPos = 0;
 
-  // Add block size to output buffer
-  outputView.setInt16(outputPos, blockSize, true); // true for little-endian
+  outputView.setInt16(outputPos, blockSize, true);
   outputPos += 2;
 
   let inputPos = 0;
-  const inputLength = inputBuffer.byteLength;
+  const inputLength = inputBytes.byteLength;
 
-  // Process the input buffer in blocks
   while (inputPos < inputLength) {
-    // Calculate the end of current block
     const blockEnd = Math.min(inputLength, inputPos + blockSize);
 
-    // Validate mono/left channel
-    ({ inputPos, outputPos } = validateBlock({
+    ({ inputPos, outputPos } = copyChannelHeader({
       inputView,
       inputPos,
       outputView,
       outputPos,
     }));
+
     if (stereo) {
-      // Validate right channel too
-      ({ inputPos, outputPos } = validateBlock({
+      ({ inputPos, outputPos } = copyChannelHeader({
         inputView,
         inputPos,
         outputView,
@@ -42,79 +43,53 @@ export function processADPCM(inputBuffer, blockSize, stereo) {
       }));
     }
 
-    while (inputPos < blockEnd) {
-      if (stereo) {
-        // Read left and right channel 32-bit values
-        const leftVal = inputView.getUint32(inputPos, true);
-        inputPos += 4;
-        const rightVal = inputView.getUint32(inputPos, true);
-        inputPos += 4;
+    if (stereo) {
+      while (inputPos < blockEnd) {
+        const remaining = blockEnd - inputPos;
+        if (remaining < 8) {
+          throw new Error("Malformed stereo ADPCM block");
+        }
 
-        // Interleave the left and right channel data in 4-bit chunks
-        outputView.setUint8(
-          outputPos++,
-          ((leftVal & 0x0000000f) << 4) | ((rightVal & 0x0000000f) << 0)
-        );
-        outputView.setUint8(
-          outputPos++,
-          ((leftVal & 0x000000f0) << 0) | ((rightVal & 0x000000f0) >> 4)
-        );
-        outputView.setUint8(
-          outputPos++,
-          ((leftVal & 0x00000f00) >> 4) | ((rightVal & 0x00000f00) >> 8)
-        );
-        outputView.setUint8(
-          outputPos++,
-          ((leftVal & 0x0000f000) >> 8) | ((rightVal & 0x0000f000) >> 12)
-        );
-        outputView.setUint8(
-          outputPos++,
-          ((leftVal & 0x000f0000) >> 12) | ((rightVal & 0x000f0000) >> 16)
-        );
-        outputView.setUint8(
-          outputPos++,
-          ((leftVal & 0x00f00000) >> 16) | ((rightVal & 0x00f00000) >> 20)
-        );
-        outputView.setUint8(
-          outputPos++,
-          ((leftVal & 0x0f000000) >> 20) | ((rightVal & 0x0f000000) >> 24)
-        );
-        outputView.setUint8(
-          outputPos++,
-          ((leftVal & 0xf0000000) >> 24) | ((rightVal & 0xf0000000) >> 28)
-        );
-      } else {
-        // Process mono data - swap nibbles for each byte
+        for (let i = 0; i < 4; i++) {
+          const leftByte = inputView.getUint8(inputPos + i);
+          const rightByte = inputView.getUint8(inputPos + 4 + i);
+
+          outputView.setUint8(
+            outputPos++,
+            ((leftByte & 0x0f) << 4) | (rightByte & 0x0f)
+          );
+          outputView.setUint8(
+            outputPos++,
+            (leftByte & 0xf0) | ((rightByte & 0xf0) >> 4)
+          );
+        }
+
+        inputPos += 8;
+      }
+    } else {
+      while (inputPos < blockEnd) {
         const byte = inputView.getUint8(inputPos++);
-
-        // Swap high and low nibbles: (low << 4) | (high >> 4)
-        const swapped = ((byte & 0x0f) << 4) | ((byte & 0xf0) >> 4);
-
-        outputView.setUint8(outputPos++, swapped);
+        outputView.setUint8(
+          outputPos++,
+          ((byte & 0x0f) << 4) | ((byte & 0xf0) >> 4)
+        );
       }
     }
   }
 
-  // Return only the portion of the buffer that we used
   return Buffer.from(outputBuffer.slice(0, outputPos));
 }
 
-function validateBlock({ inputView, inputPos, outputView, outputPos }) {
-  // Read the 32-bit state info value
-  const stateInfo = inputView.getInt32(inputPos, true); // true for little-endian
-  inputPos += 4;
-
-  // Validate ADPCM index (high 16 bits should be <= 88)
-  const index = (stateInfo >> 16) & 0xffff;
+function copyChannelHeader({ inputView, inputPos, outputView, outputPos }) {
+  const stateInfo = inputView.getInt32(inputPos, true);
+  const index = (stateInfo >>> 16) & 0xffff;
   if (index > 88) {
-    console.error("Bad ADPCM data (idx > 88)");
-    // Return partial buffer
-    return outputBuffer.slice(0, outputPos);
+    throw new Error("Bad ADPCM data (idx > 88)");
   }
 
-  // Add the validated state info to output
   outputView.setInt32(outputPos, stateInfo, true);
-  outputPos += 4;
-
-  return { inputPos, outputPos };
+  return {
+    inputPos: inputPos + 4,
+    outputPos: outputPos + 4,
+  };
 }
